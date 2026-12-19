@@ -1,0 +1,31 @@
+[package]
+name = "hollow"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+hollow-core = { path = "../core" }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "x11", "wayland", "clipboard", "accesskit"] }
+egui = "0.38"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+zeroize = "1.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+qrcode = { version = "0.14", default-features = false }
+hex = "0.4"
+unicode-normalization = "0.1"
+resvg = { version = "0.45", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["process"] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[features]
+demo = []
+
+[dev-dependencies]
+monero-wallet-util = { git = "https://github.com/monero-oxide/monero-wallet-util" }
+rand_core = { version = "0.6", features = ["getrandom"] }

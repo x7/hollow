@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Hollow
+GenericName=Monero wallet
+Comment=Keep, send and receive Monero
+Exec=hollow
+Icon=hollow
+Terminal=false
+Categories=Office;Finance;
+StartupWMClass=hollow

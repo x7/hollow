@@ -1,0 +1,17 @@
+/target/
+/dist/
+*.hollow
+*.hollow.tmp
+*.tmp
+*.keys
+*.secrets
+secrets*
+core.[0-9]*
+vgcore.*
+*.dmp
+*.mdmp
+*.log
+.env
+settings.json
+recent.json
+/screenshots/*.rgba

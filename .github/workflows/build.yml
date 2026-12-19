@@ -1,0 +1,90 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux, os: ubuntu-22.04 }
+          - { name: windows, os: windows-latest }
+          - { name: macos-arm, os: macos-latest, target: aarch64-apple-darwin }
+          - { name: macos-intel, os: macos-latest, target: x86_64-apple-darwin }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          rustup show active-toolchain
+          ${{ matrix.target && format('rustup target add {0}', matrix.target) || 'true' }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Linux packages
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libgl1-mesa-dev libwayland-dev
+
+      - name: Test
+        if: matrix.target != 'x86_64-apple-darwin'
+        run: |
+          cargo test --workspace --release --locked
+          cargo test --release --locked --features demo --target-dir target/demo -p hollow
+
+      - name: Build
+        run: cargo build --release --locked -p hollow ${{ matrix.target && format('--target {0}', matrix.target) }}
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          case "${{ runner.os }}" in
+            Linux)
+              mkdir dist/hollow
+              cp target/release/hollow app/assets/logo/hollow.svg packaging/linux/hollow.desktop dist/hollow/
+              tar -C dist -czf dist/hollow-${{ matrix.name }}.tar.gz hollow
+              rm -r dist/hollow ;;
+            Windows)
+              cp target/release/hollow.exe dist/hollow-windows.exe ;;
+            macOS)
+              packaging/macos/bundle.sh "$PWD/target/${{ matrix.target }}/release/hollow"
+              ditto -c -k --keepParent dist/Hollow.app dist/hollow-${{ matrix.name }}.zip
+              rm -r dist/Hollow.app ;;
+          esac
+          cd dist && shasum -a 256 * > SHA256SUMS-${{ matrix.name }}.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hollow-${{ matrix.name }}
+          path: dist/*
+
+  release:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: release
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish
+        run: |
+          gh release delete latest --cleanup-tag --yes || true
+          gh release create latest dist/* --target "$GITHUB_SHA" --title "Latest build" --notes "Built from $GITHUB_SHA"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
