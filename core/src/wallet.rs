@@ -84,13 +84,25 @@ pub fn wallet_dir(home: &Path) -> PathBuf {
 }
 
 pub fn file_name(name: &str) -> String {
-    let slug: String = name.trim().chars().map(|c| match c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+    let name = name.trim();
+    let slug: String = name.chars().map(|c| match c.is_alphanumeric() || c == '-' || c == '_' {
         true => c,
         false => '_',
     }).collect();
+    let mut slug = slug.trim_matches('_').to_lowercase();
+    if slug.is_empty() {
+        slug = name.chars().take(16).map(|c| format!("{:x}", c as u32)).collect::<Vec<_>>().join("-");
+    }
 
-    format!("{}.{EXTENSION}", slug.trim_matches('_').to_lowercase())
+    let mut cut = slug.len().min(SLUG_BYTES);
+    while !slug.is_char_boundary(cut) {
+        cut -= 1;
+    }
+
+    format!("{}.{EXTENSION}", &slug[..cut])
 }
+
+const SLUG_BYTES: usize = 120;
 
 pub fn list(home: &Path) -> Vec<(PathBuf, Meta)> {
     let dir = wallet_dir(home);
@@ -353,6 +365,25 @@ pub fn register_account(scanner: &mut Scanner, account: u32, addresses: u32) {
     for index in 0..addresses {
         if let Some(sub) = SubaddressIndex::new(account, index) {
             scanner.register_subaddress(sub);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_names_are_listable() {
+        assert_eq!(file_name(" Savings "), "savings.hollow");
+        assert_eq!(file_name("Café 2027"), "café_2027.hollow");
+        assert_eq!(file_name("家族の貯金"), "家族の貯金.hollow");
+        assert_ne!(file_name("家族の貯金"), file_name("储蓄"));
+        assert_ne!(file_name("💰"), file_name("🏦"));
+        for name in ["家族の貯金", "Кошелёк", "💰", "???", &"長".repeat(300)] {
+            let file = file_name(name);
+            assert!(Path::new(&file).extension().is_some_and(|x| x == EXTENSION), "{file}");
+            assert!(file.len() <= 255, "{file}");
         }
     }
 }
