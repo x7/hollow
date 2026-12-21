@@ -61,7 +61,9 @@ jobs:
               ditto -c -k --keepParent dist/Hollow.app dist/hollow-${{ matrix.name }}.zip
               rm -r dist/Hollow.app ;;
           esac
-          cd dist && shasum -a 256 * > SHA256SUMS-${{ matrix.name }}.txt
+          cd dist
+          if command -v sha256sum >/dev/null; then sum=sha256sum; else sum="shasum -a 256"; fi
+          $sum * > SHA256SUMS-${{ matrix.name }}.txt
 
       - uses: actions/upload-artifact@v4
         with:
