@@ -284,6 +284,7 @@ pub fn height_at(network: Network, timestamp: u64) -> u64 {
     let (_, anchor_height, anchor_time) = ANCHORS.iter().find(|(net, _, _)| *net == network).copied().unwrap_or(ANCHORS[0]);
     let estimate = match timestamp >= anchor_time {
         true => anchor_height + (timestamp - anchor_time) / 120,
+        false if network == Network::Mainnet && timestamp < MAINNET_V2.1 => MAINNET_V2.0.saturating_sub((MAINNET_V2.1 - timestamp) / 60),
         false => anchor_height.saturating_sub((anchor_time - timestamp) / 120),
     };
 
@@ -291,6 +292,9 @@ pub fn height_at(network: Network, timestamp: u64) -> u64 {
 }
 
 const BIRTHDAY_MARGIN: u64 = 720 * 3;
+
+// Mainnet blocks came every 60 seconds until the v2 fork in March 2016.
+const MAINNET_V2: (u64, u64) = (1_009_820, 1_458_748_291);
 
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -322,6 +326,16 @@ mod tests {
         assert!(again.polyseed);
         assert_eq!(seed.keys(Network::Mainnet).address(0, 0).to_string(), again.keys(Network::Mainnet).address(0, 0).to_string());
         assert!(seed.birthday > 1_700_000_000);
+    }
+
+    #[test]
+    fn early_dates_start_before_their_blocks() {
+        for (height, time) in [(500_000, 1_427_785_048), (1_009_751, 1_458_744_179), (1_009_820, 1_458_748_291)] {
+            let start = height_at(Network::Mainnet, time);
+            assert!(start <= height && height - start < 10_000, "block {height} estimated at {start}");
+        }
+
+        assert_eq!(height_at(Network::Mainnet, 1_397_818_193), 1);
     }
 
     #[test]
