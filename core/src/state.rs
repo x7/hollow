@@ -148,12 +148,20 @@ impl WalletState {
     }
 
     pub fn reset_scan(&mut self, height: u64) {
-        let pending: BTreeMap<String, TxInfo> = self.txs.iter().filter(|(_, t)| t.height.is_none() && t.sent.is_some()).map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut kept: BTreeMap<String, TxInfo> = self.txs.iter().filter(|(_, t)| t.height.is_none() && t.sent.is_some()).map(|(k, v)| (k.clone(), v.clone())).collect();
+        // A payment that isn't in a block yet can't be seen by the scan, so keep the coins it spends marked as pending.
+        self.outputs.retain(|o| o.pending.is_some_and(|p| kept.contains_key(&hex::encode(p))));
+        for out in &self.outputs {
+            let key = hex::encode(out.tx);
+            if let Some(info) = self.txs.get(&key) {
+                kept.insert(key, info.clone());
+            }
+        }
+
         self.restore_height = height;
         self.scanned = height;
         self.recent.clear();
-        self.outputs.clear();
-        self.txs = pending;
+        self.txs = kept;
     }
 
     pub fn block_hash(&self, height: u64) -> Option<Hash> {
@@ -362,5 +370,55 @@ impl Entry {
 
     pub fn locked(&self) -> bool {
         !self.outgoing && self.confirmations < self.required
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn coin(key: u8, tx: u8, amount: u64) -> Owned {
+        Owned {
+            blob: String::new(),
+            tx: [tx; 32],
+            key: [key; 32],
+            key_image: Some([key ^ 0xff; 32]),
+            height: 100,
+            amount,
+            account: 0,
+            index: 0,
+            unlock_height: 100 + LOCK_BLOCKS,
+            spent: None,
+            spent_height: None,
+            pending: None,
+            frozen: false,
+        }
+    }
+
+    #[test]
+    fn rescan_during_a_send_keeps_its_coins_spent() {
+        let mut state = WalletState::new(1);
+        state.tip = 500;
+        let send = [9u8; 32];
+        state.outputs.push(Owned { pending: Some(send), ..coin(1, 7, 5_000) });
+        state.outputs.push(coin(2, 8, 700));
+        state.txs.insert(hex::encode([7u8; 32]), TxInfo { height: Some(100), ..Default::default() });
+        state.txs.insert(hex::encode([8u8; 32]), TxInfo { height: Some(100), ..Default::default() });
+        let sent = Sent { amount: 3_000, change: 1_900, account: 0, ..Default::default() };
+        state.txs.insert(hex::encode(send), TxInfo { fee: 100, sent: Some(sent), ..Default::default() });
+        let before = state.balance(0);
+        assert_eq!(before, Balance { total: 2_600, unlocked: 700 });
+
+        state.reset_scan(1);
+        // The scan finds both coins again, the way Wallet::add_output adds them.
+        for found in [coin(1, 7, 5_000), coin(2, 8, 700)] {
+            if !state.outputs.iter().any(|o| o.key == found.key) {
+                state.outputs.push(found);
+            }
+        }
+
+        assert_eq!(state.balance(0), before);
+        assert_eq!(state.spendable(0).iter().map(|o| o.amount).collect::<Vec<_>>(), vec![700]);
+        assert!(state.history(0).iter().any(|e| e.hash == [7u8; 32] && !e.outgoing && e.amount == 5_000));
     }
 }
