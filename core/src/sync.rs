@@ -14,7 +14,7 @@ use crate::wallet::{BlockScan, Found, Wallet};
 
 const BATCH: u64 = 100;
 const IN_FLIGHT: usize = 6;
-const FRESH_MARGIN: u64 = 10;
+const FRESH_MARGIN: u64 = 30;
 const SAVE_EVERY: Duration = Duration::from_secs(20);
 const PENDING_GRACE: u64 = 20 * 60;
 
@@ -286,10 +286,54 @@ fn scan_one(scanner: &mut Scanner, block: ScannableBlock) -> Result<BlockScan, S
 fn start_height(wallet: &Shared, tip: u64) -> u64 {
     let mut guard = wallet.lock().expect("wallet lock");
     if guard.state.fresh {
-        let height = guard.state.restore_height.max(tip.saturating_sub(FRESH_MARGIN));
+        let now = crate::keys::height_at(guard.network(), crate::keys::now());
+        let height = fresh_start(guard.state.restore_height, now, tip);
         guard.state.reset_scan(height);
         guard.state.fresh = false;
     }
 
     guard.state.scanned
+}
+
+// The first connection can come long after the wallet was made, and its address may have been paid in between.
+// Both heights are estimates with the same offset, so only the blocks between them count. A quarter more covers blocks that came faster than usual.
+fn fresh_start(created: u64, now: u64, tip: u64) -> u64 {
+    let age = now.saturating_sub(created);
+
+    created.max(tip.saturating_sub(age + age / 4 + FRESH_MARGIN))
+}
+
+#[cfg(test)]
+mod tests {
+    use monero_wallet::address::Network;
+
+    use super::*;
+    use crate::keys;
+    use crate::wallet::Restore;
+
+    #[test]
+    fn new_wallet_scans_from_when_it_was_made() {
+        let dir = std::env::temp_dir().join(format!("hollow-first-sync-{}", std::process::id()));
+        let (wallet, _) = Wallet::create(&dir, "Offline", "long enough", Network::Mainnet, Restore::Fresh, None).unwrap();
+        let shared: Shared = Arc::new(Mutex::new(wallet));
+        let tip = keys::height_at(Network::Mainnet, keys::now()) + 50_000;
+        let first_sync = |days: u64| {
+            let mut guard = shared.lock().unwrap();
+            guard.state.reset_scan(keys::height_at(Network::Mainnet, keys::now() - days * 86_400));
+            guard.state.fresh = true;
+            drop(guard);
+
+            start_height(&shared, tip)
+        };
+        let starts = [0, 1, 3, 30].map(|days| (days, first_sync(days)));
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        for (days, start) in starts {
+            let made = tip - days * 720;
+            assert!(start < made, "made {days} days before the first sync at block {made}, scan starts at {start}");
+            assert!(made - start <= days * 180 + 32, "made {days} days before the first sync, scan starts {} blocks early", made - start);
+        }
+
+        assert!(!shared.lock().unwrap().state.fresh);
+    }
 }
