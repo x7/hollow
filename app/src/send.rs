@@ -290,6 +290,7 @@ impl SendFlow {
         Field::new(&mut self.amount).hint("0.00").mono(24.0).suffix("XMR").error(bad || over).fill(ui, &th, 58.0);
         ui.add_space(8.0);
         let msg = match (bad, over, cx.hidden()) {
+            (true, _, _) if self.amount.contains(',') => "Use a point for decimals and no commas, like 1234.5.".to_string(),
             (true, _, _) => "Enter a number, up to 12 decimal places.".to_string(),
             (_, true, true) => "That's more than you have available.".to_string(),
             (_, true, false) => format!("You have {} XMR available.", digits(available)),

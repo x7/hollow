@@ -39,15 +39,12 @@ pub fn group(value: u64) -> String {
 }
 
 pub fn parse(text: &str) -> Option<u64> {
-    let cleaned: String = text.trim().chars().filter(|c| *c != ',' && *c != '_' && !c.is_whitespace()).collect();
+    let cleaned: String = text.chars().filter(|c| *c != '_' && !c.is_whitespace()).collect();
     if cleaned.is_empty() || cleaned.starts_with('-') {
         return None;
     }
 
-    let (whole, frac) = match cleaned.split_once('.') {
-        Some((w, f)) => (w, f),
-        None => (cleaned.as_str(), ""),
-    };
+    let (whole, frac) = split(&cleaned)?;
     if frac.len() > DECIMALS || frac.contains('.') {
         return None;
     }
@@ -65,6 +62,33 @@ pub fn parse(text: &str) -> Option<u64> {
     let frac_value: u64 = padded.parse().ok()?;
 
     whole_value.checked_mul(UNIT)?.checked_add(frac_value)
+}
+
+// Many countries write 0.5 as 0,5, so a comma is only skipped where it clearly groups thousands.
+// "1,234" could mean either, and guessing wrong would send a thousand times too much, so it isn't accepted.
+fn split(text: &str) -> Option<(String, &str)> {
+    if let Some((whole, frac)) = text.split_once('.') {
+        return Some((ungroup(whole)?, frac));
+    }
+
+    match text.split_once(',') {
+        None => Some((text.to_string(), "")),
+        Some((_, rest)) if rest.contains(',') => Some((ungroup(text)?, "")),
+        Some(_) if ungroup(text).is_some() => None,
+        Some((whole, frac)) => Some((whole.to_string(), frac)),
+    }
+}
+
+fn ungroup(whole: &str) -> Option<String> {
+    let mut groups = whole.split(',');
+    let first = groups.next()?;
+    let mut rest = groups.peekable();
+    let grouped = rest.peek().is_some();
+    if grouped && (first.is_empty() || first.len() > 3 || first.starts_with('0') || rest.any(|g| g.len() != 3)) {
+        return None;
+    }
+
+    Some(whole.replace(',', ""))
 }
 
 #[cfg(test)]
@@ -85,5 +109,23 @@ mod tests {
         assert_eq!(format(1234 * UNIT + UNIT / 2), "1,234.5");
         assert_eq!(format(1), "0.000000000001");
         assert_eq!(format_short(1_234_567_890_123, 4), "1.2345");
+    }
+
+    #[test]
+    fn comma_decimals_are_not_thousands() {
+        assert_eq!(parse("0,5"), Some(UNIT / 2));
+        assert_eq!(parse("1,50"), Some(UNIT + UNIT / 2));
+        assert_eq!(parse("0,125"), Some(UNIT / 8));
+        assert_eq!(parse("1 234,5"), Some(1234 * UNIT + UNIT / 2));
+        assert_eq!(parse("0,000000000001"), Some(1));
+        assert_eq!(parse("1,234,567"), Some(1_234_567 * UNIT));
+        assert_eq!(parse("12,345.678"), Some(12_345 * UNIT + 678 * UNIT / 1000));
+        for unclear in ["1,234", "1.234,5", "1,23.4", "0,5,5", "1234,567.8", ",", ",,5"] {
+            assert_eq!(parse(unclear), None, "{unclear}");
+        }
+
+        for amount in [1, UNIT, 999 * UNIT + 1, 1234 * UNIT + UNIT / 2, 1_234_567 * UNIT, u64::MAX] {
+            assert_eq!(parse(&format(amount).replace(',', "")), Some(amount));
+        }
     }
 }
