@@ -26,6 +26,8 @@ pub enum SyncError {
     Scan(String),
     #[error("{0}")]
     Save(String),
+    #[error("The node is at block {0}, but this wallet starts at block {1}. Rescan from an earlier block, or wait if the node is still catching up.")]
+    Ahead(String, String),
 }
 
 impl From<InterfaceError> for SyncError {
@@ -80,7 +82,7 @@ impl Syncer {
         let tip = node.daemon.latest_block_number().await? as u64;
         self.check_reorg(node, wallet, tip).await?;
 
-        let start = start_height(wallet, tip);
+        let start = start_height(wallet, tip)?;
         let mut changed = false;
         if start <= tip {
             changed = self.catch_up(node, wallet, start, tip, progress).await?;
@@ -283,7 +285,7 @@ fn scan_one(scanner: &mut Scanner, block: ScannableBlock) -> Result<BlockScan, S
     Ok(BlockScan { height, hash, previous, timestamp, found, inputs, fees })
 }
 
-fn start_height(wallet: &Shared, tip: u64) -> u64 {
+fn start_height(wallet: &Shared, tip: u64) -> Result<u64, SyncError> {
     let mut guard = wallet.lock().expect("wallet lock");
     if guard.state.fresh {
         let now = crate::keys::height_at(guard.network(), crate::keys::now());
@@ -292,7 +294,13 @@ fn start_height(wallet: &Shared, tip: u64) -> u64 {
         guard.state.fresh = false;
     }
 
-    guard.state.scanned
+    // A wallet that has read nothing yet and starts above the chain isn't up to date. It just can't see any payment.
+    let state = &guard.state;
+    if state.scanned > tip + 1 && state.scanned == state.restore_height {
+        return Err(SyncError::Ahead(crate::amount::group(tip), crate::amount::group(state.scanned)));
+    }
+
+    Ok(state.scanned)
 }
 
 // The first connection can come long after the wallet was made, and its address may have been paid in between.
@@ -323,7 +331,7 @@ mod tests {
             guard.state.fresh = true;
             drop(guard);
 
-            start_height(&shared, tip)
+            start_height(&shared, tip).unwrap()
         };
         let starts = [0, 1, 3, 30].map(|days| (days, first_sync(days)));
         std::fs::remove_dir_all(&dir).unwrap();
@@ -335,5 +343,31 @@ mod tests {
         }
 
         assert!(!shared.lock().unwrap().state.fresh);
+    }
+
+    #[test]
+    fn starting_above_the_chain_is_not_synced() {
+        let dir = std::env::temp_dir().join(format!("hollow-above-tip-{}", std::process::id()));
+        let (wallet, _) = Wallet::create(&dir, "Typo", "long enough", Network::Mainnet, Restore::Fresh, Some(38_000_000)).unwrap();
+        let shared: Shared = Arc::new(Mutex::new(wallet));
+        let start = |height: u64, scanned: u64| {
+            let mut guard = shared.lock().unwrap();
+            guard.state.reset_scan(height);
+            guard.state.scanned = scanned;
+            drop(guard);
+
+            start_height(&shared, 3_800_000)
+        };
+        let typo = start(38_000_000, 38_000_000);
+        let next = start(3_800_001, 3_800_001);
+        let past = start(3_700_000, 3_700_000);
+        let behind = start(3_700_000, 3_800_500);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let text = typo.expect_err("nothing can be found from there").to_string();
+        assert!(text.contains("3,800,000") && text.contains("38,000,000"), "{text}");
+        assert_eq!(next.unwrap(), 3_800_001);
+        assert_eq!(past.unwrap(), 3_700_000);
+        assert_eq!(behind.unwrap(), 3_800_500, "a node a little behind is fine for a wallet that has scanned");
     }
 }

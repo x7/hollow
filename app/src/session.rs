@@ -211,6 +211,7 @@ impl Worker {
         let report = move |p: Progress| {
             let mut s = status.lock().expect("status");
             s.progress = p;
+            s.error = None;
             s.rev += 1;
             ctx.request_repaint();
         };

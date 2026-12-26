@@ -309,15 +309,15 @@ impl WalletPage {
             return keep;
         }
 
-        let parsed = height.trim().replace(',', "").parse::<u64>();
-        match (parsed, &self.session) {
-            (Ok(h), Some(session)) => {
+        let Some(session) = &self.session else { return false };
+        match rescan_from(height, session.status().progress.tip) {
+            Ok(h) => {
                 session.send(Cmd::Rescan(h));
                 self.cache.loaded = false;
                 false
             }
-            _ => {
-                *error = Some("Enter a block number.".into());
+            Err(err) => {
+                *error = Some(err);
                 true
             }
         }
@@ -412,6 +412,16 @@ impl WalletPage {
     }
 }
 
+// The tip is 0 until the first sync has reached a node.
+fn rescan_from(text: &str, tip: u64) -> Result<u64, String> {
+    let height = text.trim().replace(',', "").parse::<u64>().map_err(|_| "Enter a block number.")?;
+    if tip > 0 && height > tip {
+        return Err(format!("The chain is only at block {}. Enter an earlier one.", hollow_core::amount::group(tip)));
+    }
+
+    Ok(height)
+}
+
 fn read_secrets(shared: &hollow_core::sync::Shared, password: &str, seed: bool) -> Result<Vec<(String, Zeroizing<String>)>, String> {
     let guard = shared.lock().expect("wallet lock");
     if !guard.check_password(password) {
@@ -484,4 +494,18 @@ fn setting_row(ui: &mut Ui, th: &Theme, title: &str, value: &str, button: &str, 
     let spot = Rect::from_min_size(pos2(rect.right() - 88.0, y - 16.0), vec2(88.0, 32.0));
 
     ui.push_id(title, |ui| Button::new(button, Kind::Plain).at(ui, th, spot).clicked()).inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rescan_stays_on_the_chain() {
+        assert_eq!(rescan_from(" 3,700,000 ", 3_800_000), Ok(3_700_000));
+        assert_eq!(rescan_from("3800000", 3_800_000), Ok(3_800_000));
+        assert_eq!(rescan_from("38000000", 3_800_000), Err("The chain is only at block 3,800,000. Enter an earlier one.".into()));
+        assert_eq!(rescan_from("38000000", 0), Ok(38_000_000));
+        assert!(rescan_from("soon", 3_800_000).is_err());
+    }
 }
