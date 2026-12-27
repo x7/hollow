@@ -291,7 +291,6 @@ fn start_height(wallet: &Shared, tip: u64) -> Result<u64, SyncError> {
         let now = crate::keys::height_at(guard.network(), crate::keys::now());
         let height = fresh_start(guard.state.restore_height, now, tip);
         guard.state.reset_scan(height);
-        guard.state.fresh = false;
     }
 
     // A wallet that has read nothing yet and starts above the chain isn't up to date. It just can't see any payment.
@@ -343,6 +342,28 @@ mod tests {
         }
 
         assert!(!shared.lock().unwrap().state.fresh);
+    }
+
+    #[test]
+    fn rescan_before_the_first_sync_is_kept() {
+        let dir = std::env::temp_dir().join(format!("hollow-early-rescan-{}", std::process::id()));
+        let (wallet, _) = Wallet::create(&dir, "Eager", "long enough", Network::Mainnet, Restore::Fresh, None).unwrap();
+        let shared: Shared = Arc::new(Mutex::new(wallet));
+        let tip = keys::height_at(Network::Mainnet, keys::now()) + 720 * 3;
+        let starts = [1, 3, 5, 14, 400].map(|days| {
+            let picked = tip - days * 720;
+            let mut guard = shared.lock().unwrap();
+            guard.state.fresh = true;
+            guard.state.reset_scan(picked);
+            drop(guard);
+
+            (days, picked, start_height(&shared, tip).unwrap())
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        for (days, picked, start) in starts {
+            assert_eq!(start, picked, "picked a block {days} days back, scan starts {} blocks after it", start.saturating_sub(picked));
+        }
     }
 
     #[test]

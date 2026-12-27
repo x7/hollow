@@ -162,6 +162,8 @@ impl WalletState {
         self.scanned = height;
         self.recent.clear();
         self.txs = kept;
+        // The start is settled now, so the first sync of a new wallet must not move it.
+        self.fresh = false;
     }
 
     pub fn block_hash(&self, height: u64) -> Option<Hash> {
