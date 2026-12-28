@@ -306,3 +306,141 @@ fn release(wallet: &Shared, hash: Hash, keep_record: bool) {
 
     let _ = guard.save();
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use curve25519_dalek::constants::ED25519_BASEPOINT_TABLE;
+    use monero_wallet::address::Network;
+    use monero_wallet::ed25519::{Commitment, Point, Scalar};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    use super::*;
+    use crate::state::{Balance, Owned};
+    use crate::wallet::{BlockScan, Restore, Wallet};
+
+    const COIN: u64 = 5_000_000_000_000;
+    const PAID: u64 = 3_000_000_000_000;
+
+    async fn request(stream: &mut TcpStream) -> Option<String> {
+        let mut raw = Vec::new();
+        loop {
+            let text = String::from_utf8_lossy(&raw).to_string();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let size = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())).unwrap_or(0);
+                if body.len() >= size {
+                    return Some(text);
+                }
+            }
+
+            if stream.read_buf(&mut raw).await.ok()? == 0 {
+                return None;
+            }
+        }
+    }
+
+    // Takes a payment and answers with the given reply, or hangs up without a word.
+    async fn fake_node(reply: Option<&'static str>) -> Node {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let Some(text) = request(&mut stream).await else { continue };
+                let body = match text.starts_with("POST /send_raw_transaction") {
+                    true => reply,
+                    false => Some("[]"),
+                };
+                if let Some(body) = body {
+                    let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                }
+            }
+        });
+
+        Node::connect(&url, None).await.unwrap()
+    }
+
+    fn point() -> Point {
+        Point::from(&Scalar::random(&mut OsRng).into() * ED25519_BASEPOINT_TABLE)
+    }
+
+    // A made-up coin that this wallet can sign for, among 15 made-up decoys.
+    fn give_coin(wallet: &mut Wallet) -> OutputWithDecoys {
+        let spend: curve25519_dalek::Scalar = (**wallet.keys.spend_key().unwrap()).into();
+        let offset = Scalar::random(&mut OsRng);
+        let key = Point::from(&(spend + offset.into()) * ED25519_BASEPOINT_TABLE);
+        let commitment = Commitment::new(Scalar::random(&mut OsRng), COIN);
+        let mut raw = key.compress().to_bytes().to_vec();
+        offset.write(&mut raw).unwrap();
+        commitment.write(&mut raw).unwrap();
+        raw.push(RING);
+        raw.extend([1u8; RING as usize]);
+        raw.push(0);
+        for member in 0..RING {
+            let pair = match member {
+                0 => [key, commitment.commit()],
+                _ => [point(), point()],
+            };
+            raw.extend(pair.iter().flat_map(|p| p.compress().to_bytes()));
+        }
+
+        wallet.state.tip = 500;
+        wallet.state.outputs.push(Owned {
+            blob: String::new(),
+            tx: [7; 32],
+            key: key.compress().to_bytes(),
+            key_image: wallet.keys.key_image(key, offset),
+            height: 100,
+            amount: COIN,
+            account: 0,
+            index: 0,
+            unlock_height: 110,
+            spent: None,
+            spent_height: None,
+            pending: None,
+            frozen: false,
+        });
+
+        OutputWithDecoys::read(&mut raw.as_slice()).unwrap()
+    }
+
+    fn payment(wallet: &Shared, ring: OutputWithDecoys) -> Prepared {
+        let to = crate::keys::Mnemonic::generate().keys(Network::Mainnet).address(0, 0);
+        let rate = FeeRate::new(20_000, 10_000).unwrap();
+        let tx = SignableTransaction::new(RctType::ClsagBulletproofPlus, Zeroizing::new([3; 32]), vec![ring], vec![(to, PAID)], change_for(wallet, 0), vec![], rate).unwrap();
+        let fee = tx.necessary_fee();
+        let inputs = wallet.lock().unwrap().state.outputs.iter().map(|o| o.key).collect();
+
+        Prepared { tx, fee, amount: PAID, change: COIN - PAID - fee, inputs, to: vec![(to.to_string(), PAID)], account: 0, tx_key: String::new() }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_connection_does_not_raise_the_balance() {
+        let dir = std::env::temp_dir().join(format!("hollow-dropped-send-{}", std::process::id()));
+        let (wallet, _) = Wallet::create(&dir, "Cut off", "long enough", Network::Mainnet, Restore::Fresh, None).unwrap();
+        let shared: Shared = Arc::new(Mutex::new(wallet));
+        let ring = give_coin(&mut shared.lock().unwrap());
+        let first = payment(&shared, ring.clone());
+        let retry = payment(&shared, ring);
+        let change = retry.change;
+        let balance = || shared.lock().unwrap().state.balance(0);
+        let untouched = Balance { total: COIN, unlocked: COIN };
+        assert_eq!(balance(), untouched);
+
+        let lost = submit(&fake_node(None).await, &shared, first, "long enough").await;
+        assert!(matches!(lost, Err(TransferError::Unclear)), "{lost:?}");
+        assert_eq!(balance(), untouched, "the coin is free for a retry, so the change isn't on its way");
+        assert!(shared.lock().unwrap().state.history(0).iter().any(|e| e.pending()), "the payment stays in History");
+
+        let taken = r#"{"status":"OK","double_spend":false,"fee_too_low":false,"invalid_input":false,"invalid_output":false,"low_mixin":false,"not_relayed":false,"overspend":false,"too_big":false,"too_few_outputs":false,"reason":""}"#;
+        let hash = submit(&fake_node(Some(taken)).await, &shared, retry, "long enough").await.unwrap();
+        assert_eq!(balance(), Balance { total: change, unlocked: 0 }, "only the change of the retry is on its way");
+
+        let image = shared.lock().unwrap().state.outputs[0].key_image.unwrap();
+        let block = BlockScan { height: 501, hash: [1; 32], previous: [0; 32], timestamp: 0, found: vec![], inputs: vec![(image, hash)], fees: HashMap::new() };
+        shared.lock().unwrap().apply(block);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(balance(), Balance::default(), "the lost payment can't bring any change once its coin is spent");
+    }
+}

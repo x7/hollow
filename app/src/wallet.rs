@@ -494,7 +494,7 @@ fn maturing(state: &WalletState, account: u32, history: &[Entry], rows: &[AddrRo
         done: e.confirmations,
         required: e.required,
     });
-    let change = state.txs.values().filter(|t| !t.failed).filter_map(|t| {
+    let change = state.txs.iter().filter(|(k, t)| !t.failed && (t.height.is_some() || state.holds_coins(k))).filter_map(|(_, t)| {
         let sent = t.sent.as_ref().filter(|s| s.account == account && s.change > 0)?;
         let done = t.height.map(|h| state.tip.saturating_sub(h) + 1).unwrap_or(0);
 

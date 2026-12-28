@@ -207,8 +207,10 @@ fn pay(state: &mut WalletState, n: u64, value: &str, change: &str, to: &str, con
     let height = (confirmations > 0).then(|| TIP + 1 - confirmations);
     let sent = Sent { to: vec![(to.into(), xmr(value))], amount: xmr(value), change: xmr(change), tx_key: hex::encode(hash(n + 900)), account: 0, created: now() - ago };
     state.txs.insert(hex::encode(hash(n)), TxInfo { height, timestamp: now() - ago, fee: FEE, sent: Some(sent), ..Default::default() });
-    if let Some(height) = height.filter(|_| change != "0") {
-        state.outputs.push(coin(hash(n), n, height, xmr(change), 0, 0));
+    match height {
+        Some(height) if change != "0" => state.outputs.push(coin(hash(n), n, height, xmr(change), 0, 0)),
+        None => state.outputs.push(Owned { pending: Some(hash(n)), ..coin(hash(n + 800), n, TIP - 9000, xmr(value) + FEE + xmr(change), 0, 0) }),
+        _ => {}
     }
 }
 

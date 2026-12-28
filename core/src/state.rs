@@ -242,12 +242,18 @@ impl WalletState {
             }
         }
 
-        let pending = self.txs.values().filter(|t| t.height.is_none() && !t.failed).filter_map(|t| t.sent.as_ref());
+        let pending = self.txs.iter().filter(|(k, t)| t.height.is_none() && !t.failed && self.holds_coins(k)).filter_map(|(_, t)| t.sent.as_ref());
         for sent in pending.filter(|s| s.account == account) {
             bal.total += sent.change;
         }
 
         bal
+    }
+
+    // When the connection drops mid-send, the payment stays on record but its coins are free again and count in full.
+    // Its change only counts while it still holds coins, or the same money would be there twice.
+    pub fn holds_coins(&self, tx: &str) -> bool {
+        self.outputs.iter().filter_map(|o| o.pending).any(|p| hex::encode(p) == tx)
     }
 
     pub fn spendable(&self, account: u32) -> Vec<&Owned> {
