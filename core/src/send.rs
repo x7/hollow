@@ -249,13 +249,13 @@ fn finish(tx: SignableTransaction, picked: &[&Candidate], draft: &Draft, amount:
 }
 
 pub async fn submit(node: &Node, wallet: &Shared, prepared: Prepared, password: &str) -> Result<Hash, TransferError> {
-    let spend = {
+    let (spend, own) = {
         let guard = wallet.lock().expect("wallet lock");
         if !guard.check_password(password) {
             return Err(TransferError::Password);
         }
 
-        guard.keys.spend_key().cloned().ok_or(TransferError::ViewOnly)?
+        (guard.keys.spend_key().cloned().ok_or(TransferError::ViewOnly)?, guard.own_payments(&prepared.to))
     };
 
     let Prepared { tx, fee, amount, change, inputs, to, account, tx_key } = prepared;
@@ -263,7 +263,7 @@ pub async fn submit(node: &Node, wallet: &Shared, prepared: Prepared, password: 
     drop(spend);
     let hash = signed.hash();
     let now = crate::keys::now();
-    let sent = Sent { to, amount, change, tx_key, account, created: now };
+    let sent = Sent { to, amount, change, tx_key, account, created: now, own };
     record(wallet, hash, &inputs, TxInfo { height: None, timestamp: now, fee, sent: Some(sent), note: String::new(), failed: false })?;
     if let Err(err) = node.daemon.publish_transaction(&signed).await {
         let unclear = !matches!(err, PublishTransactionError::TransactionRejected(_));
@@ -323,6 +323,7 @@ mod tests {
 
     const COIN: u64 = 5_000_000_000_000;
     const PAID: u64 = 3_000_000_000_000;
+    const TAKEN: &str = r#"{"status":"OK","double_spend":false,"fee_too_low":false,"invalid_input":false,"invalid_output":false,"low_mixin":false,"not_relayed":false,"overspend":false,"too_big":false,"too_few_outputs":false,"reason":""}"#;
 
     async fn request(stream: &mut TcpStream) -> Option<String> {
         let mut raw = Vec::new();
@@ -405,8 +406,11 @@ mod tests {
         OutputWithDecoys::read(&mut raw.as_slice()).unwrap()
     }
 
-    fn payment(wallet: &Shared, ring: OutputWithDecoys) -> Prepared {
-        let to = crate::keys::Mnemonic::generate().keys(Network::Mainnet).address(0, 0);
+    fn stranger() -> MoneroAddress {
+        crate::keys::Mnemonic::generate().keys(Network::Mainnet).address(0, 0)
+    }
+
+    fn payment(wallet: &Shared, ring: OutputWithDecoys, to: MoneroAddress) -> Prepared {
         let rate = FeeRate::new(20_000, 10_000).unwrap();
         let tx = SignableTransaction::new(RctType::ClsagBulletproofPlus, Zeroizing::new([3; 32]), vec![ring], vec![(to, PAID)], change_for(wallet, 0), vec![], rate).unwrap();
         let fee = tx.necessary_fee();
@@ -421,8 +425,8 @@ mod tests {
         let (wallet, _) = Wallet::create(&dir, "Cut off", "long enough", Network::Mainnet, Restore::Fresh, None).unwrap();
         let shared: Shared = Arc::new(Mutex::new(wallet));
         let ring = give_coin(&mut shared.lock().unwrap());
-        let first = payment(&shared, ring.clone());
-        let retry = payment(&shared, ring);
+        let first = payment(&shared, ring.clone(), stranger());
+        let retry = payment(&shared, ring, stranger());
         let change = retry.change;
         let balance = || shared.lock().unwrap().state.balance(0);
         let untouched = Balance { total: COIN, unlocked: COIN };
@@ -433,8 +437,7 @@ mod tests {
         assert_eq!(balance(), untouched, "the coin is free for a retry, so the change isn't on its way");
         assert!(shared.lock().unwrap().state.history(0).iter().any(|e| e.pending()), "the payment stays in History");
 
-        let taken = r#"{"status":"OK","double_spend":false,"fee_too_low":false,"invalid_input":false,"invalid_output":false,"low_mixin":false,"not_relayed":false,"overspend":false,"too_big":false,"too_few_outputs":false,"reason":""}"#;
-        let hash = submit(&fake_node(Some(taken)).await, &shared, retry, "long enough").await.unwrap();
+        let hash = submit(&fake_node(Some(TAKEN)).await, &shared, retry, "long enough").await.unwrap();
         assert_eq!(balance(), Balance { total: change, unlocked: 0 }, "only the change of the retry is on its way");
 
         let image = shared.lock().unwrap().state.outputs[0].key_image.unwrap();
@@ -442,5 +445,38 @@ mod tests {
         shared.lock().unwrap().apply(block);
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(balance(), Balance::default(), "the lost payment can't bring any change once its coin is spent");
+    }
+
+    #[tokio::test]
+    async fn a_payment_to_oneself_stays_in_the_total() {
+        let dir = std::env::temp_dir().join(format!("hollow-own-address-{}", std::process::id()));
+        // The account and address that get paid. The last one was never handed out here, but the scan would find it.
+        for (account, index) in [(0, 0), (0, 1), (1, 0), (0, 40)] {
+            let (mut wallet, _) = Wallet::create(&dir, &format!("Own {account} {index}"), "long enough", Network::Mainnet, Restore::Fresh, None).unwrap();
+            wallet.new_address(0, "Savings");
+            wallet.new_account("Rent");
+            let to = wallet.keys.address(account, index);
+            let ring = give_coin(&mut wallet);
+            let shared: Shared = Arc::new(Mutex::new(wallet));
+            let sent = payment(&shared, ring, to);
+            let (fee, change) = (sent.fee, sent.change);
+            let hash = submit(&fake_node(Some(TAKEN)).await, &shared, sent, "long enough").await.unwrap();
+
+            let mut guard = shared.lock().unwrap();
+            let waiting = [0, 1].map(|a| guard.state.balance(a));
+            assert_eq!(waiting[0].total + waiting[1].total, COIN - fee, "paid {account}/{index}, so only the fee is gone");
+            assert_eq!(waiting[account as usize].total, if account == 0 { COIN - fee } else { PAID });
+            assert!(waiting.iter().all(|b| b.unlocked == 0));
+
+            // The block brings both coins, the way Wallet::add_output adds them.
+            let coin = Owned { pending: None, ..guard.state.outputs[0].clone() };
+            let block = BlockScan { height: 501, hash: [1; 32], previous: [0; 32], timestamp: 0, found: vec![], inputs: vec![(coin.key_image.unwrap(), hash)], fees: HashMap::new() };
+            guard.apply(block);
+            guard.state.outputs.push(Owned { tx: hash, key: [2; 32], key_image: None, height: 501, unlock_height: 511, amount: PAID, account, index, ..coin.clone() });
+            guard.state.outputs.push(Owned { tx: hash, key: [3; 32], key_image: None, height: 501, unlock_height: 511, amount: change, ..coin });
+            assert_eq!([0, 1].map(|a| guard.state.balance(a)), waiting, "paid {account}/{index}, and the block changes nothing");
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -205,7 +205,7 @@ fn receive(state: &mut WalletState, n: u64, value: &str, index: u32, confirmatio
 
 fn pay(state: &mut WalletState, n: u64, value: &str, change: &str, to: &str, confirmations: u64, ago: u64) {
     let height = (confirmations > 0).then(|| TIP + 1 - confirmations);
-    let sent = Sent { to: vec![(to.into(), xmr(value))], amount: xmr(value), change: xmr(change), tx_key: hex::encode(hash(n + 900)), account: 0, created: now() - ago };
+    let sent = Sent { to: vec![(to.into(), xmr(value))], amount: xmr(value), change: xmr(change), tx_key: hex::encode(hash(n + 900)), account: 0, created: now() - ago, own: Vec::new() };
     state.txs.insert(hex::encode(hash(n)), TxInfo { height, timestamp: now() - ago, fee: FEE, sent: Some(sent), ..Default::default() });
     match height {
         Some(height) if change != "0" => state.outputs.push(coin(hash(n), n, height, xmr(change), 0, 0)),

@@ -500,8 +500,28 @@ fn maturing(state: &WalletState, account: u32, history: &[Entry], rows: &[AddrRo
 
         (done < LOCK_BLOCKS).then(|| Maturing { name: "Change from a payment".into(), amount: sent.change, done, required: LOCK_BLOCKS })
     });
-    let mut out: Vec<Maturing> = incoming.chain(change).collect();
+    let mut out: Vec<Maturing> = incoming.chain(change).chain(moved(state, account, rows)).collect();
     out.sort_by_key(|m| m.required.saturating_sub(m.done));
+
+    out
+}
+
+// Money on its way to one of this wallet's own addresses. Once it's in a block, the account that got it from another one lists it as incoming.
+fn moved(state: &WalletState, account: u32, rows: &[AddrRow]) -> Vec<Maturing> {
+    let mut out = Vec::new();
+    for (key, info) in &state.txs {
+        let Some(sent) = info.sent.as_ref().filter(|s| !info.failed && !s.own.is_empty()) else { continue };
+        let done = match info.height {
+            Some(height) if sent.account == account => state.tip.saturating_sub(height) + 1,
+            None if state.holds_coins(key) => 0,
+            _ => continue,
+        };
+        if done >= LOCK_BLOCKS {
+            continue;
+        }
+
+        out.extend(sent.own.iter().filter(|o| o.account == account).map(|o| Maturing { name: address_name(o.index, rows), amount: o.amount, done, required: LOCK_BLOCKS }));
+    }
 
     out
 }
@@ -571,8 +591,12 @@ pub fn digits(value: u64) -> String {
     full[..keep].to_string()
 }
 
+fn address_name(index: u32, rows: &[AddrRow]) -> String {
+    rows.iter().find(|r| r.index == index).map(|r| r.name()).unwrap_or_else(|| format!("Subaddress {index}"))
+}
+
 pub fn entry_name(entry: &Entry, rows: &[AddrRow]) -> String {
-    let name_of = |index: u32| rows.iter().find(|r| r.index == index).map(|r| r.name()).unwrap_or_else(|| format!("Subaddress {index}"));
+    let name_of = |index: u32| address_name(index, rows);
     match (entry.failed, entry.outgoing, own_target(entry, rows)) {
         (true, _, _) => "Failed payment".into(),
         (_, true, Some(index)) => format!("Moved to {}", name_of(index)),
@@ -598,6 +622,8 @@ pub fn own_target(entry: &Entry, rows: &[AddrRow]) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    use hollow_core::state::{Own, Owned, Sent, TxInfo};
+
     use super::*;
 
     #[test]
@@ -606,5 +632,40 @@ mod tests {
         assert_eq!(digits(1), "0.000000000001");
         assert_eq!(digits(1_500_000_000_000), "1.5000");
         assert_eq!(digits(2_500_000_000_000_000), "2,500.0000");
+    }
+
+    #[test]
+    fn money_moved_to_oneself_is_listed_until_it_unlocks() {
+        let send = hex::encode([9u8; 32]);
+        let coin = Owned { blob: String::new(), tx: [7; 32], key: [1; 32], key_image: None, height: 100, amount: 5_000, account: 0, index: 0, unlock_height: 110, spent: None, spent_height: None, pending: Some([9; 32]), frozen: false };
+        let own = vec![Own { account: 0, index: 1, amount: 2_000 }, Own { account: 1, index: 0, amount: 1_000 }];
+        let sent = Sent { amount: 3_000, change: 1_900, own, ..Default::default() };
+        let mut state = WalletState::new(1);
+        state.tip = 500;
+        state.outputs.push(coin);
+        state.txs.insert(send.clone(), TxInfo { fee: 100, sent: Some(sent), ..Default::default() });
+        let rows = [AddrRow { index: 1, label: "Savings".into(), address: String::new(), received: 0, used: false }];
+        let listed = |state: &WalletState, account: u32| -> Vec<(String, u64, u64)> { maturing(state, account, &state.history(account), &rows).into_iter().map(|m| (m.name, m.amount, m.done)).collect() };
+        let locked = |state: &WalletState, account: u32| state.balance(account).total - state.balance(account).unlocked;
+
+        assert_eq!(listed(&state, 0), [("Change from a payment".into(), 1_900, 0), ("Savings".into(), 2_000, 0)]);
+        assert_eq!(listed(&state, 1), [("Subaddress 0".into(), 1_000, 0)]);
+        assert_eq!([locked(&state, 0), locked(&state, 1)], [3_900, 1_000]);
+
+        // The block brings all three coins.
+        let spent = Owned { pending: None, spent: Some([9; 32]), spent_height: Some(501), ..state.outputs[0].clone() };
+        state.outputs = vec![spent.clone()];
+        for (key, account, index, amount) in [(2, 0, 0, 1_900), (3, 0, 1, 2_000), (4, 1, 0, 1_000)] {
+            state.outputs.push(Owned { tx: [9; 32], key: [key; 32], height: 501, unlock_height: 511, spent: None, spent_height: None, account, index, amount, ..spent.clone() });
+        }
+        state.txs.get_mut(&send).unwrap().height = Some(501);
+        state.tip = 503;
+        assert_eq!(listed(&state, 0), [("Change from a payment".into(), 1_900, 3), ("Savings".into(), 2_000, 3)]);
+        assert_eq!(listed(&state, 1), [("Subaddress 0".into(), 1_000, 3)]);
+        assert_eq!([locked(&state, 0), locked(&state, 1)], [3_900, 1_000]);
+
+        state.tip = 510;
+        assert!(listed(&state, 0).is_empty() && listed(&state, 1).is_empty());
+        assert_eq!([locked(&state, 0), locked(&state, 1)], [0, 0]);
     }
 }

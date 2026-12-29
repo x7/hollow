@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::keys::{self, KeyError, Keys, Mnemonic};
-use crate::state::{Hash, WalletState};
+use crate::state::{Hash, Own, WalletState};
 use crate::vault::{self, Meta, Vault, VaultError};
 
 pub const ACCOUNT_LOOKAHEAD: u32 = 50;
@@ -347,6 +347,33 @@ impl Wallet {
         self.state.accounts.push(crate::state::Account::new(label.trim()));
 
         self.state.accounts.len() as u32 - 1
+    }
+
+    // Compares keys, not text, because an integrated address spells the same address differently.
+    pub fn own_payments(&self, to: &[(String, u64)]) -> Vec<Own> {
+        let network = self.network();
+        let mut left: Vec<_> = to.iter().filter_map(|(text, amount)| Some((keys::parse_address(network, text).ok()?.spend().compress(), *amount))).collect();
+        let mut own = Vec::new();
+        for (account, acct) in self.state.accounts.iter().enumerate() {
+            for index in 0..acct.labels.len() as u32 + ADDRESS_LOOKAHEAD {
+                if left.is_empty() {
+                    return own;
+                }
+
+                let account = account as u32;
+                let key = self.keys.address(account, index).spend().compress();
+                left.retain(|(spend, amount)| {
+                    let mine = *spend == key;
+                    if mine {
+                        own.push(Own { account, index, amount: *amount });
+                    }
+
+                    !mine
+                });
+            }
+        }
+
+        own
     }
 
     pub fn unused_address(&mut self, account: u32) -> u32 {

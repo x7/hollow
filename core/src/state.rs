@@ -89,6 +89,16 @@ pub struct Sent {
     pub tx_key: String,
     pub account: u32,
     pub created: u64,
+    #[serde(default)]
+    pub own: Vec<Own>,
+}
+
+// The part of a payment that goes to one of this wallet's own addresses.
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
+pub struct Own {
+    pub account: u32,
+    pub index: u32,
+    pub amount: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize, Default)]
@@ -243,15 +253,19 @@ impl WalletState {
         }
 
         let pending = self.txs.iter().filter(|(k, t)| t.height.is_none() && !t.failed && self.holds_coins(k)).filter_map(|(_, t)| t.sent.as_ref());
-        for sent in pending.filter(|s| s.account == account) {
-            bal.total += sent.change;
+        for sent in pending {
+            if sent.account == account {
+                bal.total += sent.change;
+            }
+
+            bal.total += sent.own.iter().filter(|o| o.account == account).map(|o| o.amount).sum::<u64>();
         }
 
         bal
     }
 
     // When the connection drops mid-send, the payment stays on record but its coins are free again and count in full.
-    // Its change only counts while it still holds coins, or the same money would be there twice.
+    // Its change and what it pays to this wallet only count while it still holds coins, or the same money would be there twice.
     pub fn holds_coins(&self, tx: &str) -> bool {
         self.outputs.iter().filter_map(|o| o.pending).any(|p| hex::encode(p) == tx)
     }
