@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -272,10 +273,12 @@ impl Wallet {
             self.record_tx(*tx, &scan);
         }
 
-        let seen: HashSet<Hash> = self.state.outputs.iter().map(|o| o.key).collect();
-        let found_list = std::mem::take(&mut scan.found);
+        // A sender can give two payments the same key, and spending one burns the other. So a key counts once, with the larger payment of a block.
+        let mut seen: HashSet<Hash> = self.state.outputs.iter().map(|o| o.key).collect();
+        let mut found_list = std::mem::take(&mut scan.found);
+        found_list.sort_by_key(|f| Reverse(f.output.commitment().amount));
         for found in found_list {
-            grew |= self.add_output(found, &scan, &seen);
+            grew |= self.add_output(found, &scan, &mut seen);
         }
 
         self.state.push_hash(scan.height, scan.hash);
@@ -284,10 +287,10 @@ impl Wallet {
         grew
     }
 
-    fn add_output(&mut self, found: Found, scan: &BlockScan, seen: &HashSet<Hash>) -> bool {
+    fn add_output(&mut self, found: Found, scan: &BlockScan, seen: &mut HashSet<Hash>) -> bool {
         let output = found.output;
         let key = output.key().compress().to_bytes();
-        if seen.contains(&key) {
+        if !seen.insert(key) {
             return false;
         }
 

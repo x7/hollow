@@ -313,7 +313,10 @@ mod tests {
 
     use curve25519_dalek::constants::ED25519_BASEPOINT_TABLE;
     use monero_wallet::address::Network;
+    use monero_wallet::block::{Block, BlockHeader};
     use monero_wallet::ed25519::{Commitment, Point, Scalar};
+    use monero_wallet::interface::ScannableBlock;
+    use monero_wallet::transaction::{Input, Timelock, Transaction, TransactionPrefix};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
 
@@ -478,5 +481,59 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // A block with these payments in it, the way a node hands it over.
+    fn block(height: usize, txs: Vec<Transaction>) -> ScannableBlock {
+        let prefix = TransactionPrefix { additional_timelock: Timelock::Block(height + 60), inputs: vec![Input::Gen(height)], outputs: vec![], extra: vec![] };
+        let header = BlockHeader { hardfork_version: 16, hardfork_signal: 16, timestamp: 0, previous: [0; 32], nonce: 0 };
+        let hashes = txs.iter().map(|tx| tx.hash()).collect();
+        let block = Block::new(header, Transaction::V2 { prefix, proofs: None }, hashes).unwrap();
+
+        ScannableBlock { block, transactions: txs.into_iter().map(|tx| tx.into()).collect(), output_index_for_first_ringct_output: Some(0) }
+    }
+
+    #[tokio::test]
+    async fn payments_that_share_a_key_count_once() {
+        let dir = std::env::temp_dir().join(format!("hollow-shared-key-{}", std::process::id()));
+        let open = |name: &str| Wallet::create(&dir, name, "long enough", Network::Mainnet, Restore::Fresh, None).unwrap().0;
+        let mut payer = open("Payer");
+        let ring = give_coin(&mut payer);
+        let spend = payer.keys.spend_key().unwrap().clone();
+        let payer: Shared = Arc::new(Mutex::new(payer));
+        // The amount isn't part of what the one-time key is made from, so these two payments get the same one.
+        let pay = |to: MoneroAddress, amount: u64| {
+            let rate = FeeRate::new(20_000, 10_000).unwrap();
+            let tx = SignableTransaction::new(RctType::ClsagBulletproofPlus, Zeroizing::new([3; 32]), vec![ring.clone()], vec![(to, amount)], change_for(&payer, 0), vec![], rate).unwrap();
+
+            tx.sign(&mut OsRng, &spend).unwrap()
+        };
+
+        let mut seen = Vec::new();
+        for (name, index, amounts) in [("Small first", 0, [PAID / 3, PAID]), ("Large first", 1, [PAID, PAID / 3])] {
+            let mut wallet = open(name);
+            wallet.new_address(0, "Shop");
+            let to = wallet.keys.address(0, index);
+            let blocks = vec![block(501, amounts.map(|amount| pay(to, amount)).into())];
+            let scan = crate::sync::scan_blocks(&wallet.scanner().0, blocks).unwrap().remove(0);
+            let keys: Vec<Hash> = scan.found.iter().map(|f| f.output.key().compress().to_bytes()).collect();
+            assert!(keys.len() == 2 && keys[0] == keys[1], "the block holds two payments with one key");
+
+            wallet.apply(scan);
+            wallet.state.tip = 511;
+            let image = wallet.state.outputs[0].key_image.unwrap();
+            let before = wallet.state.balance(0);
+            let shared: Shared = Arc::new(Mutex::new(wallet));
+            let coins = candidates(&shared, 0).unwrap().len();
+
+            let spent = BlockScan { height: 512, hash: [1; 32], previous: [0; 32], timestamp: 0, found: vec![], inputs: vec![(image, [9; 32])], fees: HashMap::new() };
+            let mut guard = shared.lock().unwrap();
+            guard.apply(spent);
+            seen.push((name, before, coins, guard.state.balance(0)));
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        let once = Balance { total: PAID, unlocked: PAID };
+        assert_eq!(seen, [("Small first", once, 1, Balance::default()), ("Large first", once, 1, Balance::default())]);
     }
 }
