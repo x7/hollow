@@ -322,6 +322,7 @@ mod tests {
 
     use super::*;
     use crate::state::{Balance, Owned};
+    use crate::sync::Syncer;
     use crate::wallet::{BlockScan, Restore, Wallet};
 
     const COIN: u64 = 5_000_000_000_000;
@@ -535,5 +536,50 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let once = Balance { total: PAID, unlocked: PAID };
         assert_eq!(seen, [("Small first", once, 1, Balance::default()), ("Large first", once, 1, Balance::default())]);
+    }
+
+    #[tokio::test]
+    async fn payments_to_every_address_made_since_the_last_sync_are_seen() {
+        let dir = std::env::temp_dir().join(format!("hollow-many-addresses-{}", std::process::id()));
+        let open = |name: &str| Wallet::create(&dir, name, "long enough", Network::Mainnet, Restore::Fresh, None).unwrap().0;
+        let mut payer = open("Payer");
+        let ring = give_coin(&mut payer);
+        let spend = payer.keys.spend_key().unwrap().clone();
+        let payer: Shared = Arc::new(Mutex::new(payer));
+
+        let shop: Shared = Arc::new(Mutex::new(open("Shop")));
+        let mut syncer = Syncer::new();
+        syncer.scanner(&shop);
+        let mut missed = Vec::new();
+        let mut height = 500;
+        // The wallet stays open the whole time, so the syncer still has the scanner from before these were made.
+        for (addresses, accounts) in [(200, 0), (1, 0), (199, 0), (1, 0), (0, 49), (0, 1), (0, 50), (0, 1)] {
+            let paid = {
+                let mut guard = shop.lock().unwrap();
+                let mut last = (0, 0);
+                for _ in 0..addresses {
+                    last = (0, guard.new_address(0, ""));
+                }
+
+                for _ in 0..accounts {
+                    last = (guard.new_account("Till"), 0);
+                }
+
+                last
+            };
+
+            let to = shop.lock().unwrap().keys.address(paid.0, paid.1);
+            let sent = payment(&payer, ring.clone(), to).tx.sign(&mut OsRng, &spend).unwrap();
+            height += 1;
+            let scan = crate::sync::scan_blocks(&syncer.scanner(&shop), vec![block(height, vec![sent])]).unwrap().remove(0);
+            let mut guard = shop.lock().unwrap();
+            guard.apply(scan);
+            if guard.state.received_by(paid.0, paid.1) != PAID {
+                missed.push(paid);
+            }
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(missed.is_empty(), "payments to these (account, address) pairs never showed: {missed:?}");
     }
 }

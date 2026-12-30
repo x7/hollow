@@ -247,9 +247,16 @@ impl Wallet {
         self.secrets.polyseed
     }
 
+    // How many accounts there are, and the most addresses made in any one of them.
+    pub fn issued(&self) -> (u32, u32) {
+        let addresses = self.state.accounts.iter().map(|a| a.labels.len() as u32).max().unwrap_or(1);
+
+        (self.state.accounts.len() as u32, addresses)
+    }
+
     pub fn scanner(&self) -> (Scanner, (u32, u32)) {
-        let accounts = self.state.accounts.len() as u32 + ACCOUNT_LOOKAHEAD;
-        let addresses = self.state.accounts.iter().map(|a| a.labels.len() as u32).max().unwrap_or(1) + ADDRESS_LOOKAHEAD;
+        let (issued_accounts, issued_addresses) = self.issued();
+        let (accounts, addresses) = (issued_accounts + ACCOUNT_LOOKAHEAD, issued_addresses + ADDRESS_LOOKAHEAD);
         let mut scanner = Scanner::new(self.keys.view_pair());
         for account in 0..accounts {
             register_account(&mut scanner, account, addresses);

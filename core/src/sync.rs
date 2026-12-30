@@ -47,7 +47,7 @@ pub struct Progress {
 pub type Shared = Arc<Mutex<Wallet>>;
 
 pub struct Syncer {
-    scanner: Option<Scanner>,
+    scanner: Option<(Scanner, (u32, u32))>,
     last_save: Instant,
     missing: HashMap<Hash, u32>,
 }
@@ -67,15 +67,18 @@ impl Syncer {
         self.scanner = None;
     }
 
-    fn scanner(&mut self, wallet: &Shared) -> Scanner {
-        if let Some(scanner) = &self.scanner {
+    pub(crate) fn scanner(&mut self, wallet: &Shared) -> Scanner {
+        let guard = wallet.lock().expect("wallet lock");
+        let (accounts, addresses) = guard.issued();
+        // Addresses made since the scanner was built can run past the ones it watches.
+        if let Some((scanner, _)) = self.scanner.as_ref().filter(|(_, watched)| accounts <= watched.0 && addresses <= watched.1) {
             return scanner.clone();
         }
 
-        let fresh = wallet.lock().expect("wallet lock").scanner().0;
+        let fresh = guard.scanner();
         self.scanner = Some(fresh.clone());
 
-        fresh
+        fresh.0
     }
 
     pub async fn run(&mut self, node: &Node, wallet: &Shared, progress: &(dyn Fn(Progress) + Send + Sync)) -> Result<bool, SyncError> {
