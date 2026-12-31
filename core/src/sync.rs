@@ -123,8 +123,7 @@ impl Syncer {
                 None => break,
             };
             let blocks = job.await.map_err(|e| SyncError::Scan(e.to_string()))??;
-            let scanner = self.scanner(wallet);
-            let scans = tokio::task::spawn_blocking(move || scan_blocks(&scanner, blocks)).await.map_err(|e| SyncError::Scan(e.to_string()))??;
+            let scans = self.scan(wallet, blocks).await?;
             changed |= self.apply(wallet, scans, tip)?;
 
             let scanned = wallet.lock().expect("wallet lock").state.scanned;
@@ -138,6 +137,21 @@ impl Syncer {
         Ok(changed)
     }
 
+    // A payment to an address this wallet didn't know yet moves the watched range on, and these same blocks can hold one past the old range.
+    // So they are read again until they bring no new address.
+    pub(crate) async fn scan(&mut self, wallet: &Shared, blocks: Vec<ScannableBlock>) -> Result<Vec<BlockScan>, SyncError> {
+        loop {
+            let scanner = self.scanner(wallet);
+            let batch = blocks.clone();
+            let scans = tokio::task::spawn_blocking(move || scan_blocks(&scanner, batch)).await.map_err(|e| SyncError::Scan(e.to_string()))??;
+            if !wallet.lock().expect("wallet lock").mark_found(&scans) {
+                return Ok(scans);
+            }
+
+            self.scanner = None;
+        }
+    }
+
     fn apply(&mut self, wallet: &Shared, scans: Vec<BlockScan>, tip: u64) -> Result<bool, SyncError> {
         let mut guard = wallet.lock().expect("wallet lock");
         let mut changed = false;
@@ -148,9 +162,7 @@ impl Syncer {
             }
 
             changed |= !scan.found.is_empty() || !scan.inputs.is_empty();
-            if guard.apply(scan) {
-                self.scanner = None;
-            }
+            guard.apply(scan);
         }
 
         guard.state.tip = tip;

@@ -64,6 +64,13 @@ pub struct Found {
     pub coinbase: bool,
 }
 
+impl Found {
+    // The account and address it was paid to.
+    fn address(&self) -> (u32, u32) {
+        self.output.subaddress().map(|s| (s.account(), s.address())).unwrap_or((0, 0))
+    }
+}
+
 pub struct BlockScan {
     pub height: u64,
     pub hash: Hash,
@@ -265,8 +272,19 @@ impl Wallet {
         (scanner, (accounts, addresses))
     }
 
-    pub fn apply(&mut self, mut scan: BlockScan) -> bool {
+    // Adds the addresses these payments went to, and says whether any of them is new here.
+    pub fn mark_found(&mut self, scans: &[BlockScan]) -> bool {
         let mut grew = false;
+        for found in scans.iter().flat_map(|s| &s.found) {
+            let (account, index) = found.address();
+            grew |= self.state.issued(account) <= index;
+            self.state.mark_used(account, index);
+        }
+
+        grew
+    }
+
+    pub fn apply(&mut self, mut scan: BlockScan) {
         let mine: HashMap<Hash, usize> = self.state.outputs.iter().enumerate().filter_map(|(i, o)| o.key_image.map(|k| (k, i))).collect();
         for (image, tx) in &scan.inputs {
             let idx = match mine.get(image) {
@@ -285,23 +303,21 @@ impl Wallet {
         let mut found_list = std::mem::take(&mut scan.found);
         found_list.sort_by_key(|f| Reverse(f.output.commitment().amount));
         for found in found_list {
-            grew |= self.add_output(found, &scan, &mut seen);
+            self.add_output(found, &scan, &mut seen);
         }
 
         self.state.push_hash(scan.height, scan.hash);
         self.state.scanned = scan.height + 1;
-
-        grew
     }
 
-    fn add_output(&mut self, found: Found, scan: &BlockScan, seen: &mut HashSet<Hash>) -> bool {
+    fn add_output(&mut self, found: Found, scan: &BlockScan, seen: &mut HashSet<Hash>) {
+        let (account, index) = found.address();
         let output = found.output;
         let key = output.key().compress().to_bytes();
         if !seen.insert(key) {
-            return false;
+            return;
         }
 
-        let (account, index) = output.subaddress().map(|s| (s.account(), s.address())).unwrap_or((0, 0));
         let lock = match found.coinbase {
             true => crate::state::COINBASE_LOCK,
             false => crate::state::LOCK_BLOCKS,
@@ -313,7 +329,6 @@ impl Wallet {
         };
         let key_image = self.keys.key_image(output.key(), output.key_offset());
         let tx = output.transaction();
-        let was_issued = self.state.issued(account) > index;
         self.state.mark_used(account, index);
         self.state.outputs.push(crate::state::Owned {
             blob: hex::encode(output.serialize()),
@@ -331,8 +346,6 @@ impl Wallet {
             frozen: false,
         });
         self.record_tx(tx, scan);
-
-        !was_issued
     }
 
     fn record_tx(&mut self, tx: Hash, scan: &BlockScan) {

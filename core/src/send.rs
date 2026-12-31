@@ -582,4 +582,47 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(missed.is_empty(), "payments to these (account, address) pairs never showed: {missed:?}");
     }
+
+    #[tokio::test]
+    async fn a_restored_wallet_sees_payments_far_apart_in_one_batch() {
+        let dir = std::env::temp_dir().join(format!("hollow-far-apart-{}", std::process::id()));
+        let open = |name: &str| Wallet::create(&dir, name, "long enough", Network::Mainnet, Restore::Fresh, None).unwrap().0;
+        let mut payer = open("Payer");
+        let ring = give_coin(&mut payer);
+        let spend = payer.keys.spend_key().unwrap().clone();
+        let payer: Shared = Arc::new(Mutex::new(payer));
+
+        // The (account, address) pairs each block pays. A restored wallet only watches 200 addresses and 50 accounts past the ones it knows.
+        let batches = [
+            ("Next block", vec![vec![(0, 150)], vec![(0, 300)]]),
+            ("Same block", vec![vec![(0, 150), (0, 300)]]),
+            ("Steps", vec![vec![(0, 150)], vec![(0, 300)], vec![], vec![(0, 450)]]),
+            ("Accounts", vec![vec![(40, 0)], vec![(80, 0)], vec![(80, 150)]]),
+        ];
+        let mut missed = Vec::new();
+        for (name, batch) in batches {
+            let shop: Shared = Arc::new(Mutex::new(open(name)));
+            let paid: Vec<(u32, u32)> = batch.iter().flatten().copied().collect();
+            let blocks = batch.into_iter().enumerate().map(|(at, paid)| {
+                let txs = paid.into_iter().map(|(account, index)| {
+                    let to = shop.lock().unwrap().keys.address(account, index);
+
+                    payment(&payer, ring.clone(), to).tx.sign(&mut OsRng, &spend).unwrap()
+                });
+
+                block(501 + at, txs.collect())
+            });
+            let blocks = blocks.collect();
+            let scans = Syncer::new().scan(&shop, blocks).await.unwrap();
+            let mut guard = shop.lock().unwrap();
+            for scan in scans {
+                guard.apply(scan);
+            }
+
+            missed.extend(paid.into_iter().filter(|(account, index)| guard.state.received_by(*account, *index) != PAID).map(|at| (name, at)));
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(missed.is_empty(), "these payments never showed: {missed:?}");
+    }
 }
