@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 pub const LOCK_BLOCKS: u64 = 10;
 pub const COINBASE_LOCK: u64 = 60;
 const RECENT_HASHES: usize = 128;
+// How far the known accounts and addresses can move on before the blocks behind are worth reading again.
+const ACCOUNT_SLACK: u32 = 6;
+const ADDRESS_SLACK: u32 = 25;
 
 pub type Hash = [u8; 32];
 
@@ -126,6 +129,13 @@ impl Account {
     }
 }
 
+// Blocks to read a second time, from next up to but not including end.
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
+pub struct Again {
+    pub next: u64,
+    pub end: u64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct WalletState {
     pub restore_height: u64,
@@ -141,6 +151,11 @@ pub struct WalletState {
     pub tip: u64,
     #[serde(default)]
     pub fresh: bool,
+    #[serde(default)]
+    pub again: Option<Again>,
+    // The accounts and addresses that were known in every block that isn't up for a second read.
+    #[serde(default)]
+    pub known: Option<(u32, u32)>,
 }
 
 impl WalletState {
@@ -154,6 +169,8 @@ impl WalletState {
             accounts: vec![Account::new("Primary account")],
             tip: 0,
             fresh: false,
+            again: None,
+            known: Some((1, 1)),
         }
     }
 
@@ -174,6 +191,8 @@ impl WalletState {
         self.txs = kept;
         // The start is settled now, so the first sync of a new wallet must not move it.
         self.fresh = false;
+        self.again = None;
+        self.known = Some(self.made());
     }
 
     pub fn block_hash(&self, height: u64) -> Option<Hash> {
@@ -220,6 +239,28 @@ impl WalletState {
 
         self.recent.retain(|(h, _)| *h < height);
         self.scanned = height.max(self.restore_height);
+        self.again = self.again.map(|a| Again { end: a.end.min(self.scanned), ..a }).filter(|a| a.next < a.end);
+    }
+
+    // How many accounts there are, and the most addresses made in any one of them.
+    pub fn made(&self) -> (u32, u32) {
+        let addresses = self.accounts.iter().map(|a| a.labels.len() as u32).max().unwrap_or(1);
+
+        (self.accounts.len() as u32, addresses)
+    }
+
+    // A payment to an address this wallet never made means the seed was used before, and an address further on may have been paid in a block that was read already.
+    // A few new addresses don't matter, because the scanner watches many more than that.
+    pub fn moved_on(&mut self, before: (u32, u32)) {
+        let known = self.known.unwrap_or(before);
+        let made = self.made();
+        self.known = Some(known);
+        if made.0.saturating_sub(known.0) < ACCOUNT_SLACK && made.1.saturating_sub(known.1) < ADDRESS_SLACK {
+            return;
+        }
+
+        self.known = Some(made);
+        self.again = Some(Again { next: self.restore_height, end: self.scanned }).filter(|a| a.next < a.end);
     }
 
     pub fn issued(&self, account: u32) -> u32 {

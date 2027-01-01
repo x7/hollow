@@ -314,7 +314,7 @@ mod tests {
     use curve25519_dalek::constants::ED25519_BASEPOINT_TABLE;
     use monero_wallet::address::Network;
     use monero_wallet::block::{Block, BlockHeader};
-    use monero_wallet::ed25519::{Commitment, Point, Scalar};
+    use monero_wallet::ed25519::{Commitment, CompressedPoint, Point, Scalar};
     use monero_wallet::interface::ScannableBlock;
     use monero_wallet::transaction::{Input, Timelock, Transaction, TransactionPrefix};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -322,21 +322,22 @@ mod tests {
 
     use super::*;
     use crate::state::{Balance, Owned};
-    use crate::sync::Syncer;
+    use crate::sync::{Progress, Syncer};
     use crate::wallet::{BlockScan, Restore, Wallet};
 
     const COIN: u64 = 5_000_000_000_000;
     const PAID: u64 = 3_000_000_000_000;
     const TAKEN: &str = r#"{"status":"OK","double_spend":false,"fee_too_low":false,"invalid_input":false,"invalid_output":false,"low_mixin":false,"not_relayed":false,"overspend":false,"too_big":false,"too_few_outputs":false,"reason":""}"#;
 
-    async fn request(stream: &mut TcpStream) -> Option<String> {
+    // The head and the body of what was asked.
+    async fn request(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
         let mut raw = Vec::new();
         loop {
-            let text = String::from_utf8_lossy(&raw).to_string();
-            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let (head, body) = (String::from_utf8_lossy(&raw[..at]).to_string(), &raw[at + 4..]);
                 let size = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse().ok())).unwrap_or(0);
                 if body.len() >= size {
-                    return Some(text);
+                    return Some((head, body.to_vec()));
                 }
             }
 
@@ -352,8 +353,8 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = listener.accept().await {
-                let Some(text) = request(&mut stream).await else { continue };
-                let body = match text.starts_with("POST /send_raw_transaction") {
+                let Some((head, _)) = request(&mut stream).await else { continue };
+                let body = match head.starts_with("POST /send_raw_transaction") {
                     true => reply,
                     false => Some("[]"),
                 };
@@ -624,5 +625,127 @@ mod tests {
 
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(missed.is_empty(), "these payments never showed: {missed:?}");
+    }
+
+    fn size(len: usize) -> [u8; 4] {
+        ((len as u32) << 2 | 2).to_le_bytes()
+    }
+
+    fn field(name: &str, kind: u8, len: usize) -> Vec<u8> {
+        [&[name.len() as u8], name.as_bytes(), &[kind], &size(len)[..]].concat()
+    }
+
+    fn blob(name: &str, bytes: &[u8]) -> Vec<u8> {
+        [&field(name, 0x0a, bytes.len()), bytes].concat()
+    }
+
+    // The answer to get_blocks.bin, in Monero's own binary format.
+    fn blocks_bin(chain: &[(Block, Vec<Transaction>)]) -> Vec<u8> {
+        let mut out = [&[1, 17, 1, 1, 1, 1, 2, 1, 1], &size(3)[..], &blob("status", b"OK")].concat();
+        out.extend(field("blocks", 0x8c, chain.len()));
+        for (block, txs) in chain {
+            out.extend(size(if txs.is_empty() { 1 } else { 2 }));
+            out.extend(blob("block", &block.serialize()));
+            if !txs.is_empty() {
+                out.extend(field("txs", 0x8c, txs.len()));
+            }
+
+            for tx in txs {
+                let (pruned, _) = tx.clone().pruned_with_prunable();
+                out.extend(size(2));
+                out.extend(blob("blob", &pruned.serialize()));
+                out.extend(blob("prunable_hash", &tx.prunable_hash().unwrap()));
+            }
+        }
+
+        out.extend(field("output_indices", 0x8c, chain.len()));
+        for (_, txs) in chain {
+            out.extend([&size(1)[..], &field("indices", 0x8c, txs.len() + 1), &size(0)].concat());
+            for tx in txs {
+                let count = tx.prefix().outputs.len();
+                out.extend([&size(1)[..], &field("indices", 0x85, count), &vec![0; count * 8]].concat());
+            }
+        }
+
+        out
+    }
+
+    // Serves this chain, which starts at block 1.
+    async fn chain_node(chain: Vec<(Block, Vec<Transaction>)>) -> Node {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let Some((head, body)) = request(&mut stream).await else { continue };
+                let number = |name: &str| {
+                    let at = body.windows(name.len()).position(|w| w == name.as_bytes()).unwrap() + name.len() + 1;
+
+                    u64::from_le_bytes(body[at..at + 8].try_into().unwrap()) as usize
+                };
+                let reply = match head.split(' ').nth(1).unwrap_or_default() {
+                    "/get_height" => format!(r#"{{"height":{},"status":"OK"}}"#, chain.len() + 1).into_bytes(),
+                    "/get_blocks.bin" => {
+                        let from = number("start_height") - 1;
+
+                        blocks_bin(&chain[from..chain.len().min(from + number("max_block_count"))])
+                    }
+                    _ => b"[]".to_vec(),
+                };
+                let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len()).as_bytes()).await;
+                let _ = stream.write_all(&reply).await;
+            }
+        });
+
+        Node::connect(&url, None).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_restored_wallet_sees_a_far_address_that_was_paid_first() {
+        let dir = std::env::temp_dir().join(format!("hollow-far-first-{}", std::process::id()));
+        let open = |name: &str| Wallet::create(&dir, name, "long enough", Network::Mainnet, Restore::Fresh, None).unwrap();
+        let mut payer = open("Payer").0;
+        let ring = give_coin(&mut payer);
+        let spend = payer.keys.spend_key().unwrap().clone();
+        let payer: Shared = Arc::new(Mutex::new(payer));
+        let (mut shop, words) = open("Shop");
+        shop.state.mark_used(0, 320);
+        let pay = |index: u32| payment(&payer, ring.clone(), shop.keys.address(0, index)).tx.sign(&mut OsRng, &spend).unwrap();
+
+        // Address 320 is past the 200 that a restored wallet watches, until address 150 turns up. The coin from address 300 is spent in the last blocks.
+        let (first, second, near) = (pay(320), pay(300), pay(150));
+        let scan = crate::sync::scan_blocks(&shop.scanner().0, vec![block(20, vec![second.clone()])]).unwrap().remove(0);
+        let coin = &scan.found[0].output;
+        let image = shop.keys.key_image(coin.key(), coin.key_offset()).unwrap();
+        let mut spent = payment(&payer, ring.clone(), stranger()).tx.sign(&mut OsRng, &spend).unwrap();
+        let Transaction::V2 { prefix, .. } = &mut spent else { panic!("a new payment is version 2") };
+        let Input::ToKey { key_image, .. } = &mut prefix.inputs[0] else { panic!("a payment spends a coin") };
+        *key_image = CompressedPoint::from(image);
+
+        let mut chain: Vec<(Block, Vec<Transaction>)> = Vec::new();
+        for height in 1..=260 {
+            let txs = match height {
+                10 => vec![first.clone()],
+                20 => vec![second.clone()],
+                230 => vec![near.clone()],
+                255 => vec![spent.clone()],
+                _ => vec![],
+            };
+            let mut made = block(height, txs.clone()).block;
+            made.header.previous = chain.last().map(|(b, _)| b.hash()).unwrap_or_default();
+            chain.push((made, txs));
+        }
+
+        let node = chain_node(chain).await;
+        let restored = Wallet::create(&dir, "Restored", "long enough", Network::Mainnet, Restore::Seed(words.unwrap().to_string()), Some(1)).unwrap().0;
+        let shared: Shared = Arc::new(Mutex::new(restored));
+        let shown = Mutex::new(Vec::new());
+        Syncer::new().run(&node, &shared, &|p: Progress| shown.lock().unwrap().push(p.scanned > p.tip)).await.unwrap();
+        let guard = shared.lock().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!([320, 300, 150].map(|index| guard.state.received_by(0, index)), [PAID; 3]);
+        assert_eq!(guard.state.balance(0), Balance { total: 2 * PAID, unlocked: 2 * PAID }, "the coin from address 300 is spent");
+        let shown = shown.into_inner().unwrap();
+        assert_eq!(shown.iter().position(|synced| *synced), Some(shown.len() - 1), "it only says synced at the end");
     }
 }

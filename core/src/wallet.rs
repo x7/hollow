@@ -254,15 +254,8 @@ impl Wallet {
         self.secrets.polyseed
     }
 
-    // How many accounts there are, and the most addresses made in any one of them.
-    pub fn issued(&self) -> (u32, u32) {
-        let addresses = self.state.accounts.iter().map(|a| a.labels.len() as u32).max().unwrap_or(1);
-
-        (self.state.accounts.len() as u32, addresses)
-    }
-
     pub fn scanner(&self) -> (Scanner, (u32, u32)) {
-        let (issued_accounts, issued_addresses) = self.issued();
+        let (issued_accounts, issued_addresses) = self.state.made();
         let (accounts, addresses) = (issued_accounts + ACCOUNT_LOOKAHEAD, issued_addresses + ADDRESS_LOOKAHEAD);
         let mut scanner = Scanner::new(self.keys.view_pair());
         for account in 0..accounts {
@@ -274,6 +267,7 @@ impl Wallet {
 
     // Adds the addresses these payments went to, and says whether any of them is new here.
     pub fn mark_found(&mut self, scans: &[BlockScan]) -> bool {
+        let before = self.state.made();
         let mut grew = false;
         for found in scans.iter().flat_map(|s| &s.found) {
             let (account, index) = found.address();
@@ -281,10 +275,43 @@ impl Wallet {
             self.state.mark_used(account, index);
         }
 
+        if grew {
+            self.state.moved_on(before);
+        }
+
         grew
     }
 
-    pub fn apply(&mut self, mut scan: BlockScan) {
+    pub fn apply(&mut self, scan: BlockScan) {
+        let (height, hash) = (scan.height, scan.hash);
+        self.add_block(scan);
+        self.state.push_hash(height, hash);
+        self.state.scanned = height + 1;
+    }
+
+    // For blocks that were applied before, when fewer addresses were known.
+    pub fn apply_again(&mut self, scans: Vec<BlockScan>) {
+        let (Some(first), Some(last)) = (scans.first().map(|s| s.height), scans.last().map(|s| s.height)) else { return };
+        let coins = self.state.outputs.len();
+        for scan in scans {
+            self.add_block(scan);
+        }
+
+        let Some(mut again) = self.state.again else { return };
+        // A coin that only shows up now may be spent in any block after it.
+        if self.state.outputs.len() > coins {
+            again.end = self.state.scanned;
+        }
+
+        // These blocks can have moved the known addresses on once more, and then it starts over.
+        if again.next == first {
+            again.next = last + 1;
+        }
+
+        self.state.again = Some(again).filter(|a| a.next < a.end);
+    }
+
+    fn add_block(&mut self, mut scan: BlockScan) {
         let mine: HashMap<Hash, usize> = self.state.outputs.iter().enumerate().filter_map(|(i, o)| o.key_image.map(|k| (k, i))).collect();
         for (image, tx) in &scan.inputs {
             let idx = match mine.get(image) {
@@ -305,9 +332,6 @@ impl Wallet {
         for found in found_list {
             self.add_output(found, &scan, &mut seen);
         }
-
-        self.state.push_hash(scan.height, scan.hash);
-        self.state.scanned = scan.height + 1;
     }
 
     fn add_output(&mut self, found: Found, scan: &BlockScan, seen: &mut HashSet<Hash>) {

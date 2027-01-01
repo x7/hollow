@@ -45,6 +45,7 @@ pub struct Progress {
 }
 
 pub type Shared = Arc<Mutex<Wallet>>;
+type Fetch = tokio::task::JoinHandle<Result<Vec<ScannableBlock>, SyncError>>;
 
 pub struct Syncer {
     scanner: Option<(Scanner, (u32, u32))>,
@@ -69,7 +70,7 @@ impl Syncer {
 
     pub(crate) fn scanner(&mut self, wallet: &Shared) -> Scanner {
         let guard = wallet.lock().expect("wallet lock");
-        let (accounts, addresses) = guard.issued();
+        let (accounts, addresses) = guard.state.made();
         // Addresses made since the scanner was built can run past the ones it watches.
         if let Some((scanner, _)) = self.scanner.as_ref().filter(|(_, watched)| accounts <= watched.0 && addresses <= watched.1) {
             return scanner.clone();
@@ -90,6 +91,8 @@ impl Syncer {
         if start <= tip {
             changed = self.catch_up(node, wallet, start, tip, progress).await?;
         }
+
+        changed |= self.read_again(node, wallet, tip, progress).await?;
 
         {
             let mut guard = wallet.lock().expect("wallet lock");
@@ -112,12 +115,7 @@ impl Syncer {
         let mut queue = VecDeque::new();
         let mut changed = false;
         loop {
-            while queue.len() < IN_FLIGHT && next <= tip {
-                let end = (next + BATCH - 1).min(tip);
-                queue.push_back(spawn_fetch(node.clone(), next, end));
-                next = end + 1;
-            }
-
+            fetch_ahead(node, &mut queue, &mut next, tip);
             let job = match queue.pop_front() {
                 Some(job) => job,
                 None => break,
@@ -126,15 +124,57 @@ impl Syncer {
             let scans = self.scan(wallet, blocks).await?;
             changed |= self.apply(wallet, scans, tip)?;
 
-            let scanned = wallet.lock().expect("wallet lock").state.scanned;
+            let (scanned, again) = {
+                let guard = wallet.lock().expect("wallet lock");
+                (guard.state.scanned, guard.state.again.is_some())
+            };
             let rate = (scanned - start) as f64 / began.elapsed().as_secs_f64().max(0.001);
-            progress(Progress { start, scanned, tip, blocks_per_sec: rate });
+            // Past the tip means synced, and it isn't while there are blocks to read again.
+            let shown = if again { scanned.min(tip) } else { scanned };
+            progress(Progress { start, scanned: shown, tip, blocks_per_sec: rate });
             if self.last_save.elapsed() > SAVE_EVERY {
                 self.save(wallet)?;
             }
         }
 
         Ok(changed)
+    }
+
+    // Goes over the blocks that were read before the wallet knew how far its addresses go.
+    async fn read_again(&mut self, node: &Node, wallet: &Shared, tip: u64, progress: &(dyn Fn(Progress) + Send + Sync)) -> Result<bool, SyncError> {
+        let began = Instant::now();
+        let mut queue = VecDeque::new();
+        let mut next = 0;
+        let mut at = None;
+        let mut read = 0;
+        loop {
+            let (start, again) = {
+                let guard = wallet.lock().expect("wallet lock");
+                (guard.state.restore_height, guard.state.again)
+            };
+            let Some(again) = again else { break };
+            if at != Some(again.next) {
+                queue.clear();
+                next = again.next;
+            }
+
+            fetch_ahead(node, &mut queue, &mut next, tip.min(again.end - 1));
+            let Some(job) = queue.pop_front() else { break };
+            let blocks = job.await.map_err(|e| SyncError::Scan(e.to_string()))??;
+            let scans = self.scan(wallet, blocks).await?;
+            let done = scans.last().map(|s| s.height + 1);
+            read += scans.len();
+            at = done;
+            wallet.lock().expect("wallet lock").apply_again(scans);
+
+            let rate = read as f64 / began.elapsed().as_secs_f64().max(0.001);
+            progress(Progress { start, scanned: done.unwrap_or(start).min(tip), tip, blocks_per_sec: rate });
+            if self.last_save.elapsed() > SAVE_EVERY {
+                self.save(wallet)?;
+            }
+        }
+
+        Ok(read > 0)
     }
 
     // A payment to an address this wallet didn't know yet moves the watched range on, and these same blocks can hold one past the old range.
@@ -251,7 +291,15 @@ fn decode(text: &str) -> Option<Hash> {
     Some(out)
 }
 
-fn spawn_fetch(node: Node, start: u64, end: u64) -> tokio::task::JoinHandle<Result<Vec<ScannableBlock>, SyncError>> {
+fn fetch_ahead(node: &Node, queue: &mut VecDeque<Fetch>, next: &mut u64, last: u64) {
+    while queue.len() < IN_FLIGHT && *next <= last {
+        let end = (*next + BATCH - 1).min(last);
+        queue.push_back(spawn_fetch(node.clone(), *next, end));
+        *next = end + 1;
+    }
+}
+
+fn spawn_fetch(node: Node, start: u64, end: u64) -> Fetch {
     tokio::spawn(async move {
         let mut tries = 0;
         loop {
